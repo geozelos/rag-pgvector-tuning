@@ -49,8 +49,8 @@ test-unit: ## Run pytest without integration tests
 	uv run pytest tests/ -q --cov=rag --cov-branch -m "not integration"
 
 .PHONY: integration
-integration: ## Run PostgreSQL integration test (needs Postgres on DATABASE_URL)
-	uv run pytest tests/test_integration_api.py -m integration -v --no-cov
+integration: ## Run PostgreSQL integration tests (needs Postgres on DATABASE_URL)
+	uv run pytest tests/test_integration_api.py tests/test_integration_plan_cache.py -m integration -v --no-cov
 
 .PHONY: security
 security: ## Bandit + pip-audit (matches CI security job shape)

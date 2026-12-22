@@ -648,3 +648,60 @@ def test_ingest_upsert_key_includes_tenant(http_client_mock_db: tuple[TestClient
     assert r.status_code == 200
     sql = conn.executemany.await_args.args[0]
     assert "ON CONFLICT (tenant_id, doc_id, chunk_index)" in sql
+
+
+def test_retrieve_returns_metadata_as_object(http_client_mock_db: tuple[TestClient, object]) -> None:
+    client, conn = http_client_mock_db
+    conn.fetch = AsyncMock(
+        return_value=[
+            {
+                "id": 1,
+                "doc_id": "d1",
+                "chunk_index": 0,
+                "content": "c1",
+                "metadata": '{"tier":"gold"}',
+                "cosine_sim": 0.9,
+            }
+        ]
+    )
+    r = client.post("/retrieve", json={"query": "q", "k": 3})
+    assert r.status_code == 200
+    metadata = r.json()["results"][0]["metadata"]
+    assert metadata == {"tier": "gold"}
+    assert isinstance(metadata, dict)
+
+
+def test_retrieve_embedding_failure_returns_503(
+    http_client_mock_db: tuple[TestClient, object],
+) -> None:
+    client, _conn = http_client_mock_db
+
+    class _Boom:
+        async def embed(self, text: str, dim: int) -> list[float]:
+            raise RuntimeError("embedding backend down")
+
+        async def aclose(self) -> None:
+            return None
+
+    client.app.state.embedding_backend = _Boom()
+    r = client.post("/retrieve", json={"query": "q", "k": 3})
+    assert r.status_code == 503
+    assert r.json()["detail"] == "Embedding provider failed (see server logs)."
+
+
+def test_ingest_embedding_failure_returns_503(
+    http_client_mock_db: tuple[TestClient, object],
+) -> None:
+    client, _conn = http_client_mock_db
+
+    class _Boom:
+        async def embed(self, text: str, dim: int) -> list[float]:
+            raise RuntimeError("embedding backend down")
+
+        async def aclose(self) -> None:
+            return None
+
+    client.app.state.embedding_backend = _Boom()
+    r = client.post("/ingest/chunks", json={"chunks": [{"doc_id": "d", "content": "c"}]})
+    assert r.status_code == 503
+    assert r.json()["detail"] == "Embedding provider failed (see server logs)."

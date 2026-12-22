@@ -674,6 +674,102 @@ def test_cli_recall_check_reports_ef_below_k(
     assert "ef_search is below k for 1 question(s)" in out
 
 
+def test_cli_retrieve_connect_error_exits_without_traceback(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import httpx
+
+    class FakeClient:
+        def __init__(self, *a: object, **k: object) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+        def post(self, path: str, json: dict | None = None, params: dict | None = None) -> None:
+            raise httpx.ConnectError("connection refused")
+
+    monkeypatch.setattr(cli_mod.httpx, "Client", FakeClient)
+    code = cli_mod.main(["retrieve", "--query", "x"])
+    captured = capsys.readouterr()
+    assert code == 1
+    assert "Traceback" not in captured.err
+    err = json.loads(captured.err)
+    assert "connection refused" in err["error"]
+
+
+def test_cli_recall_check_invalid_sweep_ef_exits_2(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    class FakeClient:
+        def __init__(self, *a: object, **k: object) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+        def post(self, path: str, json: dict | None = None, params: dict | None = None) -> _OkJsonResp:
+            raise AssertionError("recall-check must reject a bad --sweep-ef before HTTP")
+
+    monkeypatch.setattr(cli_mod.httpx, "Client", FakeClient)
+    path = _write_questions(['{"id": "a", "query": "q", "k": 2}'])
+    try:
+        code = cli_mod.main(["recall-check", "--questions", path, "--sweep-ef", "8,abc"])
+    finally:
+        import os
+
+        os.unlink(path)
+    captured = capsys.readouterr()
+    assert code == 2
+    assert "Traceback" not in captured.err
+    err = json.loads(captured.err)
+    assert err["error"] == "invalid_sweep_ef"
+
+
+def test_cli_compare_omits_hnsw_knobs_on_ivfflat_profile(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls: list[dict] = []
+
+    class FakeClient:
+        def __init__(self, *a: object, **k: object) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+        def get(self, path: str) -> _OkJsonResp:
+            assert path == "/config/active-profile"
+            return _OkJsonResp({"profile": {"index_family": "ivfflat"}})
+
+        def post(self, path: str, json: dict | None = None, params: dict | None = None) -> _OkJsonResp:
+            calls.append(json or {})
+            if json and json.get("exact"):
+                return _OkJsonResp(
+                    {
+                        "duration_ms": 8.0,
+                        "results": [{"id": 1, "doc_id": "doc-a", "chunk_index": 0, "content": "kept"}],
+                    }
+                )
+            return _OkJsonResp(
+                {
+                    "duration_ms": 1.0,
+                    "index_family": "ivfflat",
+                    "ivfflat_probes": 10,
+                    "results": [{"id": 1, "doc_id": "doc-a", "chunk_index": 0, "content": "kept"}],
+                    "plan": {"vector_index_used": True},
+                }
+            )
+
+    monkeypatch.setattr(cli_mod.httpx, "Client", FakeClient)
+    code = cli_mod.main(["compare", "--query", "q", "--k", "10", "--ef-search", "8"])
+    assert code == 0
+    assert calls[1].get("hnsw_ef_search") is None
+    assert "hnsw_iterative_scan" not in calls[1]
+    out = capsys.readouterr().out
+    assert "Found 1 of 1 passages" in out
+
+
 def test_recall_check_text_does_not_blame_index_when_all_retrieves_failed() -> None:
     summary = {"questions": 1, "measured": 0, "index_not_used": 0, "errors": 1}
     text = cli_mod.format_recall_check_text({"summary": summary, "sweep": [{"summary": summary}]})

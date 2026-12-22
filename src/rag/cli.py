@@ -22,6 +22,11 @@ def _print_json(data: Any) -> None:
     print(json.dumps(data, indent=2))
 
 
+def _handle_request_error(exc: httpx.RequestError) -> int:
+    print(json.dumps({"error": str(exc)}, indent=2), file=sys.stderr)
+    return 1
+
+
 def _handle_response(r: httpx.Response) -> int:
     try:
         r.raise_for_status()
@@ -190,6 +195,40 @@ def format_compare_text(report: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _active_index_family(client: httpx.Client) -> str:
+    """Read the active index family. Older test doubles without GET stay on HNSW."""
+    getter = getattr(client, "get", None)
+    if getter is None:
+        return "hnsw"
+    resp = getter("/config/active-profile")
+    resp.raise_for_status()
+    body = resp.json()
+    profile = body.get("profile") if isinstance(body, dict) else None
+    if isinstance(profile, dict) and profile.get("index_family"):
+        return str(profile["index_family"])
+    if isinstance(body, dict) and body.get("index_family"):
+        return str(body["index_family"])
+    return "hnsw"
+
+
+def _fast_retrieve_body(
+    payload: dict[str, Any],
+    *,
+    ef_search: int,
+    iterative_scan: str | None,
+    with_explain: bool,
+    index_family: str,
+) -> dict[str, Any]:
+    fast_body: dict[str, Any] = {**payload}
+    if index_family == "hnsw":
+        fast_body["hnsw_ef_search"] = ef_search
+        if iterative_scan is not None:
+            fast_body["hnsw_iterative_scan"] = iterative_scan
+    if with_explain:
+        fast_body["explain"] = True
+    return fast_body
+
+
 def _compare_pair(
     client: httpx.Client,
     *,
@@ -198,17 +237,17 @@ def _compare_pair(
     top_n: int,
     iterative_scan: str | None,
     with_explain: bool,
+    index_family: str = "hnsw",
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     exact_resp = client.post("/retrieve", json={**payload, "exact": True})
     exact_resp.raise_for_status()
-    fast_body: dict[str, Any] = {
-        "hnsw_ef_search": ef_search,
-        **payload,
-    }
-    if iterative_scan is not None:
-        fast_body["hnsw_iterative_scan"] = iterative_scan
-    if with_explain:
-        fast_body["explain"] = True
+    fast_body = _fast_retrieve_body(
+        payload,
+        ef_search=ef_search,
+        iterative_scan=iterative_scan,
+        with_explain=with_explain,
+        index_family=index_family,
+    )
     fast_resp = client.post("/retrieve", json=fast_body)
     fast_resp.raise_for_status()
     return exact_resp.json(), fast_resp.json()
@@ -283,6 +322,7 @@ def run_recall_check(
     min_recall: float | None,
     min_weighted_recall: float | None,
     require_index: bool = False,
+    index_family: str = "hnsw",
 ) -> tuple[dict[str, Any], int]:
     """Run recall check; return payload and exit code (0 pass, 1 fail gate)."""
     ef_values = sorted(sweep_ef) if sweep_ef else [ef_search]
@@ -316,9 +356,13 @@ def run_recall_check(
                 rows.append({"id": q["id"], "query": q["query"], "error": "exact_retrieve_failed"})
                 continue
             payload = _retrieve_payload_from_question(q)
-            fast_body: dict[str, Any] = {**payload, "hnsw_ef_search": ef, "explain": True}
-            if iterative_scan is not None:
-                fast_body["hnsw_iterative_scan"] = iterative_scan
+            fast_body = _fast_retrieve_body(
+                payload,
+                ef_search=ef,
+                iterative_scan=iterative_scan,
+                with_explain=True,
+                index_family=index_family,
+            )
             try:
                 fast_resp = client.post("/retrieve", json=fast_body)
                 fast_resp.raise_for_status()
@@ -581,100 +625,124 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     client = _client(args.base_url, args.api_key, args.timeout)
     try:
-        if args.command == "ingest":
-            if args.file == "-":
-                raw = sys.stdin.read()
-            else:
-                raw = Path(args.file).read_text(encoding="utf-8")
-            body = _parse_cli_json(raw, label="ingest_body")
-            r = client.post("/ingest/chunks", json=body)
-            return _handle_response(r)
+        return _dispatch(client, args)
+    except httpx.RequestError as exc:
+        return _handle_request_error(exc)
+    finally:
+        client.close()
 
-        if args.command == "retrieve":
-            payload: dict[str, Any] = {"query": args.query, "k": args.k}
-            if args.tenant_id is not None:
-                payload["tenant_id"] = args.tenant_id
-            if args.source_type is not None:
-                payload["source_type"] = args.source_type
-            if args.metadata_filter is not None:
-                payload["metadata_filter"] = _parse_cli_json(
-                    args.metadata_filter,
-                    label="metadata_filter",
-                )
-            if args.hnsw_ef_search is not None:
-                payload["hnsw_ef_search"] = args.hnsw_ef_search
-            if getattr(args, "hnsw_iterative_scan", None) is not None:
-                payload["hnsw_iterative_scan"] = args.hnsw_iterative_scan
-            if args.explain:
-                payload["explain"] = True
-            r = client.post("/retrieve", json=payload)
-            return _handle_response(r)
 
-        if args.command == "tune-step":
-            r = client.post("/tuner/step", params={"auto_apply": args.auto_apply})
-            return _handle_response(r)
+def _dispatch(client: httpx.Client, args: argparse.Namespace) -> int:
+    if args.command == "ingest":
+        if args.file == "-":
+            raw = sys.stdin.read()
+        else:
+            raw = Path(args.file).read_text(encoding="utf-8")
+        body = _parse_cli_json(raw, label="ingest_body")
+        r = client.post("/ingest/chunks", json=body)
+        return _handle_response(r)
 
-        if args.command == "compare":
-            payload: dict[str, Any] = {"query": args.query, "k": args.k}
-            if args.tenant_id is not None:
-                payload["tenant_id"] = args.tenant_id
-            if args.source_type is not None:
-                payload["source_type"] = args.source_type
-            if args.metadata_filter is not None:
-                payload["metadata_filter"] = _parse_cli_json(
-                    args.metadata_filter,
-                    label="metadata_filter",
-                )
-            ef_search = args.hnsw_ef_search
-            if ef_search is None:
-                ef_search = max(40, args.k)
-            try:
-                exact_body, fast_body = _compare_pair(
-                    client,
-                    payload=payload,
-                    ef_search=ef_search,
-                    top_n=args.top_n,
-                    iterative_scan=args.hnsw_iterative_scan,
-                    with_explain=True,
-                )
-            except httpx.HTTPStatusError as exc:
-                return _handle_response(exc.response)
-            report = build_compare_report(
-                query=args.query,
-                k=args.k,
+    if args.command == "retrieve":
+        payload: dict[str, Any] = {"query": args.query, "k": args.k}
+        if args.tenant_id is not None:
+            payload["tenant_id"] = args.tenant_id
+        if args.source_type is not None:
+            payload["source_type"] = args.source_type
+        if args.metadata_filter is not None:
+            payload["metadata_filter"] = _parse_cli_json(
+                args.metadata_filter,
+                label="metadata_filter",
+            )
+        if args.hnsw_ef_search is not None:
+            payload["hnsw_ef_search"] = args.hnsw_ef_search
+        if getattr(args, "hnsw_iterative_scan", None) is not None:
+            payload["hnsw_iterative_scan"] = args.hnsw_iterative_scan
+        if args.explain:
+            payload["explain"] = True
+        r = client.post("/retrieve", json=payload)
+        return _handle_response(r)
+
+    if args.command == "tune-step":
+        r = client.post("/tuner/step", params={"auto_apply": args.auto_apply})
+        return _handle_response(r)
+
+    if args.command == "compare":
+        payload: dict[str, Any] = {"query": args.query, "k": args.k}
+        if args.tenant_id is not None:
+            payload["tenant_id"] = args.tenant_id
+        if args.source_type is not None:
+            payload["source_type"] = args.source_type
+        if args.metadata_filter is not None:
+            payload["metadata_filter"] = _parse_cli_json(
+                args.metadata_filter,
+                label="metadata_filter",
+            )
+        ef_search = args.hnsw_ef_search
+        if ef_search is None:
+            ef_search = max(40, args.k)
+        try:
+            index_family = _active_index_family(client)
+            exact_body, fast_body = _compare_pair(
+                client,
+                payload=payload,
                 ef_search=ef_search,
-                exact=exact_body,
-                fast=fast_body,
                 top_n=args.top_n,
                 iterative_scan=args.hnsw_iterative_scan,
+                with_explain=True,
+                index_family=index_family,
             )
-            if args.json:
-                _print_json(report)
-            else:
-                print(format_compare_text(report), end="")
-            return 0
+        except httpx.HTTPStatusError as exc:
+            return _handle_response(exc.response)
+        except httpx.RequestError as exc:
+            return _handle_request_error(exc)
+        report = build_compare_report(
+            query=args.query,
+            k=args.k,
+            ef_search=ef_search,
+            exact=exact_body,
+            fast=fast_body,
+            top_n=args.top_n,
+            iterative_scan=args.hnsw_iterative_scan,
+        )
+        if args.json:
+            _print_json(report)
+        else:
+            print(format_compare_text(report), end="")
+        return 0
 
-        if args.command == "recall-check":
-            meta_default = (
-                _parse_cli_json(args.metadata_filter, label="metadata_filter")
-                if args.metadata_filter is not None
-                else None
+    if args.command == "recall-check":
+        meta_default = (
+            _parse_cli_json(args.metadata_filter, label="metadata_filter")
+            if args.metadata_filter is not None
+            else None
+        )
+        try:
+            raw = Path(args.questions).read_text(encoding="utf-8")
+            questions = load_questions_jsonl(
+                raw,
+                default_k=args.k,
+                default_tenant_id=args.tenant_id,
+                default_source_type=args.source_type,
+                default_metadata_filter=meta_default,
             )
+        except (OSError, ValueError) as exc:
+            print(json.dumps({"error": str(exc)}, indent=2), file=sys.stderr)
+            return 2
+        sweep: list[int] | None = None
+        if args.sweep_ef:
             try:
-                raw = Path(args.questions).read_text(encoding="utf-8")
-                questions = load_questions_jsonl(
-                    raw,
-                    default_k=args.k,
-                    default_tenant_id=args.tenant_id,
-                    default_source_type=args.source_type,
-                    default_metadata_filter=meta_default,
-                )
-            except (OSError, ValueError) as exc:
-                print(json.dumps({"error": str(exc)}, indent=2), file=sys.stderr)
-                return 2
-            sweep: list[int] | None = None
-            if args.sweep_ef:
                 sweep = [int(x.strip()) for x in args.sweep_ef.split(",") if x.strip()]
+            except ValueError:
+                print(
+                    json.dumps(
+                        {"error": "invalid_sweep_ef", "detail": args.sweep_ef},
+                        indent=2,
+                    ),
+                    file=sys.stderr,
+                )
+                return 2
+        try:
+            index_family = _active_index_family(client)
             payload, code = run_recall_check(
                 client,
                 questions,
@@ -685,16 +753,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 min_recall=args.min_recall,
                 min_weighted_recall=args.min_weighted_recall,
                 require_index=args.require_index,
+                index_family=index_family,
             )
-            if args.json:
-                _print_json(payload)
-            else:
-                print(format_recall_check_text(payload), end="")
-            return code
-
-    finally:
-        client.close()
-
+        except httpx.RequestError as exc:
+            return _handle_request_error(exc)
+        if args.json:
+            _print_json(payload)
+        else:
+            print(format_recall_check_text(payload), end="")
+        return code
     return 1
 
 

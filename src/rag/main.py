@@ -186,6 +186,18 @@ def embedding_backend(req: Request):
     return req.app.state.embedding_backend
 
 
+def _serialize_retrieve_row(row: Any) -> dict[str, Any]:
+    """Turn one asyncpg row into JSON, decoding ``metadata`` when the driver returns text."""
+    data = dict(row)
+    metadata = data.get("metadata")
+    if isinstance(metadata, str):
+        try:
+            data["metadata"] = json.loads(metadata)
+        except json.JSONDecodeError:
+            data["metadata"] = {}
+    return data
+
+
 def _build_retrieve_sql_and_params(
     vec_lit: str,
     k: int,
@@ -594,7 +606,7 @@ async def retrieve(req: Request, body: RetrievePayload) -> dict[str, Any]:
         ),
         "ivfflat_probes": None if body.exact else (probes if profile.index_family == "ivfflat" else None),
         "duration_ms": elapsed_ms,
-        "results": [dict(r) for r in rows],
+        "results": [_serialize_retrieve_row(r) for r in rows],
     }
     if plan_summary is not None:
         out["plan"] = plan_summary

@@ -127,6 +127,14 @@ def test_readme_chart_matches_measured_asset() -> None:
     assert "95%" not in readme
 
 
+def test_makefile_integration_runs_plan_cache() -> None:
+    makefile = Path(__file__).resolve().parents[1] / "Makefile"
+    text = makefile.read_text(encoding="utf-8")
+    block = text.split(".PHONY: integration", 1)[1].split(".PHONY:", 1)[0]
+    assert "tests/test_integration_api.py" in block
+    assert "tests/test_integration_plan_cache.py" in block
+
+
 def test_makefile_demo_retries_ready_and_leaves_readme_alone() -> None:
     makefile = Path(__file__).resolve().parents[1] / "Makefile"
     text = makefile.read_text(encoding="utf-8")

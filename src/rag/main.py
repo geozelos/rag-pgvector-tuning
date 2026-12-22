@@ -26,7 +26,7 @@ import logging
 import time
 from contextlib import asynccontextmanager
 from collections import defaultdict, deque
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Literal
 
 import asyncpg
 from fastapi import APIRouter, FastAPI, HTTPException, Query, Request
@@ -40,6 +40,8 @@ from rag.embedding_backend import build_embedding_backend
 from rag.models_config import EmbeddingModelConfig
 from rag.settings import Settings
 from rag.telemetry import TelemetryCollector, assert_param_whitelisted
+from rag.explain_plan import vector_index_used_from_explain
+from rag.pgvector_version import version_at_least
 from rag.tuner import PhysicalTuner, apply_search_session_params
 
 logger = logging.getLogger("rag")
@@ -74,6 +76,11 @@ def create_app(settings: Settings) -> FastAPI:
         app.state.tuner = tuner
         app.state.embedding_backend = emb_backend
         app.state.pool = pool
+        async with pool.acquire() as conn:
+            pgvector_version = await conn.fetchval(
+                "SELECT extversion FROM pg_extension WHERE extname = 'vector'",
+            )
+        app.state.pgvector_version = str(pgvector_version) if pgvector_version else None
         yield
         await emb_backend.aclose()
         await pool.close()
@@ -221,6 +228,7 @@ async def health() -> dict[str, str]:
 async def ready(req: Request) -> JSONResponse | dict[str, Any]:
     """Verify PostgreSQL, pgvector extension, and migrated ``chunks`` table (use for readiness probes)."""
     checks: dict[str, bool] = {"database": False, "pgvector": False, "chunks_table": False}
+    pgvector_version: str | None = getattr(req.app.state, "pgvector_version", None)
     pl = pool(req)
     try:
         async with pl.acquire() as conn:
@@ -230,6 +238,13 @@ async def ready(req: Request) -> JSONResponse | dict[str, Any]:
                 "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'vector')"
             )
             checks["pgvector"] = bool(ext_ok)
+            if ext_ok:
+                pgvector_version = await conn.fetchval(
+                    "SELECT extversion FROM pg_extension WHERE extname = 'vector'",
+                )
+                req.app.state.pgvector_version = (
+                    str(pgvector_version) if pgvector_version else None
+                )
             tbl_ok = await conn.fetchval("SELECT to_regclass('public.chunks') IS NOT NULL")
             checks["chunks_table"] = bool(tbl_ok)
     except Exception as exc:  # noqa: BLE001
@@ -253,7 +268,10 @@ async def ready(req: Request) -> JSONResponse | dict[str, Any]:
                 "detail": f"checks failed: {', '.join(failed)}",
             },
         )
-    return {"status": "ready", "checks": checks}
+    payload: dict[str, Any] = {"status": "ready", "checks": checks}
+    if pgvector_version:
+        payload["pgvector_version"] = pgvector_version
+    return payload
 
 
 @router.get("/config/active-profile")
@@ -407,6 +425,20 @@ class RetrievePayload(BaseModel):
             "the active profile is not HNSW."
         ),
     )
+    hnsw_iterative_scan: Literal["off", "relaxed_order", "strict_order"] | None = Field(
+        default=None,
+        description=(
+            "Per-request HNSW iterative_scan (pgvector >= 0.8). Rejected when exact=true "
+            "or index_family is not hnsw."
+        ),
+    )
+    explain: bool = Field(
+        default=False,
+        description=(
+            "When true (non-exact retrieves only), include a plan summary showing whether "
+            "the query used the vector ANN index."
+        ),
+    )
 
 
 @router.post("/retrieve")
@@ -433,27 +465,48 @@ async def retrieve(req: Request, body: RetrievePayload) -> dict[str, Any]:
     backend = embedding_backend(req)
     name, profile = tuner.active()
 
+    g = bundle(req).guardrails
+    pgvector_version = getattr(req.app.state, "pgvector_version", None)
     try:
         if body.hnsw_ef_search is not None:
-            assert_param_whitelisted("hnsw.ef_search", bundle(req).guardrails)
-        session = tuner.session_overrides(hnsw_ef_search=body.hnsw_ef_search)
+            assert_param_whitelisted("hnsw.ef_search", g)
+        if body.hnsw_iterative_scan is not None:
+            assert_param_whitelisted("hnsw.iterative_scan", g)
+        session = tuner.session_overrides(
+            hnsw_ef_search=body.hnsw_ef_search,
+            hnsw_iterative_scan=body.hnsw_iterative_scan,
+        )
     except ValueError as exc:
-        logger.warning("retrieve hnsw_ef_search rejected: %s", exc)
+        logger.warning("retrieve search override rejected: %s", exc)
         raise HTTPException(
             status_code=400,
             detail="Invalid runtime search override.",
         ) from None
 
-    if body.hnsw_ef_search is not None and body.exact:
+    if body.exact and (body.hnsw_ef_search is not None or body.hnsw_iterative_scan is not None):
         raise HTTPException(
             status_code=400,
-            detail="hnsw_ef_search cannot be combined with exact=true.",
+            detail="hnsw_ef_search and hnsw_iterative_scan cannot be combined with exact=true.",
         )
     if body.hnsw_ef_search is not None and profile.index_family != "hnsw":
         raise HTTPException(
             status_code=400,
             detail="hnsw_ef_search applies only when the active profile index_family is hnsw.",
         )
+    if body.hnsw_iterative_scan is not None:
+        if profile.index_family != "hnsw":
+            raise HTTPException(
+                status_code=400,
+                detail="hnsw_iterative_scan applies only when the active profile index_family is hnsw.",
+            )
+        if not version_at_least(pgvector_version, (0, 8, 0)):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "hnsw_iterative_scan requires pgvector extension >= 0.8.0 "
+                    f"(installed: {pgvector_version!r})."
+                ),
+            )
 
     ef = session.hnsw_ef_search or profile.search.hnsw_ef_search
     probes = session.ivfflat_probes or profile.search.ivfflat_probes
@@ -476,6 +529,7 @@ async def retrieve(req: Request, body: RetrievePayload) -> dict[str, Any]:
         body.metadata_filter,
     )
 
+    plan_summary: dict[str, Any] | None = None
     async with pl.acquire() as conn:
         async with conn.transaction():
             if body.exact:
@@ -487,6 +541,13 @@ async def retrieve(req: Request, body: RetrievePayload) -> dict[str, Any]:
                 # prefer seq-scan+sort (looks like "slow + perfect recall") and hide the knob.
                 await conn.execute("SELECT set_config('enable_seqscan', 'off', true)")
                 await apply_search_session_params(conn, profile, session)
+            if body.explain and not body.exact:
+                explain_rows = await conn.fetch(f"EXPLAIN (FORMAT JSON) {sql}", *sql_params)
+                if explain_rows:
+                    plan_raw = explain_rows[0][0]
+                    if isinstance(plan_raw, str):
+                        plan_raw = json.loads(plan_raw)
+                    plan_summary = vector_index_used_from_explain(plan_raw)
             rows = await conn.fetch(sql, *sql_params)
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -501,15 +562,23 @@ async def retrieve(req: Request, body: RetrievePayload) -> dict[str, Any]:
         filter_metadata=body.metadata_filter,
     )
     logger.info("%s", TelemetryCollector.format_log_line(payload))
-    return {
+    out: dict[str, Any] = {
         "profile": name,
         "index_family": profile.index_family,
         "exact": body.exact,
         "hnsw_ef_search": None if body.exact else (ef if profile.index_family == "hnsw" else None),
+        "hnsw_iterative_scan": (
+            None
+            if body.exact or profile.index_family != "hnsw"
+            else (body.hnsw_iterative_scan or session.hnsw_iterative_scan)
+        ),
         "ivfflat_probes": None if body.exact else (probes if profile.index_family == "ivfflat" else None),
         "duration_ms": elapsed_ms,
         "results": [dict(r) for r in rows],
     }
+    if plan_summary is not None:
+        out["plan"] = plan_summary
+    return out
 
 
 @router.get("/telemetry/summary")

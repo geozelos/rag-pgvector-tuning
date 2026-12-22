@@ -55,3 +55,13 @@ uv run rag-cli retrieve --query "return policy" --k 5 --tenant-id demo \
 
 - Empty `metadata` on ingest is stored as `{}`.
 - Combine with `tenant_id` / `source_type` for narrower candidate sets before vector ordering.
+- Narrow filters can push Postgres toward **filter + sort** instead of the HNSW index. Use `rag-cli compare` or `recall-check` with **`explain`** (enabled by default on those commands) and read `vector_index_used` in the JSON plan.
+- On pgvector **0.8+**, per-request **`hnsw_iterative_scan`** (`off` / `relaxed_order` / `strict_order`) can recover recall on filtered ANN queries:
+
+```bash
+uv run rag-cli retrieve --query "return policy" --k 10 --tenant-id demo \
+  --metadata-filter '{"section":"returns"}' \
+  --iterative-scan relaxed_order
+```
+
+See [eval-recall.md](eval-recall.md) for batch recall checks over filtered questions.

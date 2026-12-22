@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
+
+HnswIterativeScan = Literal["off", "relaxed_order", "strict_order"]
 
 from rag.profiles import Guardrails, PhysicalProfile, ProfilesFile
 from rag.telemetry import TelemetryCollector
@@ -28,6 +30,7 @@ class RuntimeOverrides:
 
     hnsw_ef_search: int | None = None
     ivfflat_probes: int | None = None
+    hnsw_iterative_scan: str | None = None
 
 
 class PhysicalTuner:
@@ -61,13 +64,21 @@ class PhysicalTuner:
         probes = self.overrides.ivfflat_probes or prof.search.ivfflat_probes
         return ef, probes
 
-    def session_overrides(self, *, hnsw_ef_search: int | None = None) -> RuntimeOverrides:
-        """Overrides for one retrieve. Request ``hnsw_ef_search`` wins; process state is not mutated."""
+    def session_overrides(
+        self,
+        *,
+        hnsw_ef_search: int | None = None,
+        hnsw_iterative_scan: str | None = None,
+    ) -> RuntimeOverrides:
+        """Overrides for one retrieve. Request knobs win; process state is not mutated."""
         if hnsw_ef_search is not None:
             self._clamp_ef(hnsw_ef_search)
+        if hnsw_iterative_scan is not None:
+            self._validate_iterative_scan(hnsw_iterative_scan)
         return RuntimeOverrides(
             hnsw_ef_search=hnsw_ef_search if hnsw_ef_search is not None else self.overrides.hnsw_ef_search,
             ivfflat_probes=self.overrides.ivfflat_probes,
+            hnsw_iterative_scan=hnsw_iterative_scan,
         )
 
     def set_override(
@@ -91,6 +102,11 @@ class PhysicalTuner:
         g = self.guardrails
         if v < g.min_ef_search or v > g.max_ef_search:
             msg = f"hnsw_ef_search {v} out of bounds [{g.min_ef_search}, {g.max_ef_search}]"
+            raise ValueError(msg)
+
+    def _validate_iterative_scan(self, mode: str) -> None:
+        if mode not in ("off", "relaxed_order", "strict_order"):
+            msg = f"hnsw_iterative_scan {mode!r} must be off, relaxed_order, or strict_order"
             raise ValueError(msg)
 
     def _clamp_probes(self, v: int) -> None:
@@ -260,6 +276,11 @@ async def apply_search_session_params(conn: Any, profile: PhysicalProfile, overr
         await conn.execute(
             "SELECT set_config('hnsw.ef_search', $1, true)",
             str(int(ef)),
+        )
+    if profile.index_family == "hnsw" and overrides.hnsw_iterative_scan is not None:
+        await conn.execute(
+            "SELECT set_config('hnsw.iterative_scan', $1, true)",
+            overrides.hnsw_iterative_scan,
         )
     if profile.index_family == "ivfflat" and probes is not None:
         await conn.execute(

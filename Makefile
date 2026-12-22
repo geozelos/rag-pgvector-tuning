@@ -88,6 +88,12 @@ assert httpx.get(u,timeout=2).status_code==200, 'API not ready'"
 readme-assets: ## Regenerate docs/assets/*.png from live retrieve responses
 	uv run --with pillow python scripts/generate_readme_assets.py
 
+.PHONY: recall-check
+recall-check: ## Batch recall vs exact oracle on examples/questions.demo.jsonl (API must be up)
+	uv run rag-cli recall-check \
+		--questions examples/questions.demo.jsonl \
+		--ef-search 40 --k 20 --tenant-id demo --json
+
 .PHONY: compare
 compare: ## Show passages a fast search misses versus the exact top-k (API must be up)
 	uv run rag-cli compare \

@@ -1,0 +1,3 @@
+{"id": "cluster-0", "query": "HNSW ef_search latency recall approximate nearest neighbor pgvector query exploration", "k": 20, "tenant_id": "demo"}
+{"id": "cluster-1", "query": "IVFFlat probes inverted lists scan approximate search postgresql vector index", "k": 20, "tenant_id": "demo"}
+{"id": "metadata-filter", "query": "metadata filter jsonb containment tenant scope before vector ordering candidates", "k": 10, "tenant_id": "demo", "metadata_filter": {"bench": true, "cluster": 3}}

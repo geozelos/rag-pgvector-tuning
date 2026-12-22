@@ -1,25 +1,77 @@
-# Recipe: Minimal recall smoke (`eval_recall.py`)
+# Recipe: Recall checks (compare + recall-check)
 
-**Goal:** One command to ingest a tiny labeled set, run a couple of queries (including **`metadata_filter`**), and print whether expected **`doc_id`** values appear in the top‑**k** hits.
+**Goal:** Measure whether approximate HNSW search returns the same passages as an exact (seq-scan) oracle — on one question or a whole labeled set, including under **metadata filters**.
 
-## Run
-
-```bash
-export RAG_BASE_URL=http://127.0.0.1:8000   # default if unset
-uv run python scripts/eval_recall.py --k 5
-```
-
-Skip ingest if data already exists:
+## Single question (`compare`)
 
 ```bash
-uv run python scripts/eval_recall.py --k 5 --skip-ingest
+uv run rag-cli compare \
+  --query "What is ef_search?" \
+  --k 10 --ef-search 8 --tenant-id demo
 ```
 
-## Interpretation
+Output includes **recall**, **weighted recall** (1/rank weighting), and a **WARNING** when a top-3 exact passage is missing.
 
-- With **`EMBEDDING_BACKEND=demo`**, rankings are **not** semantic—**`hit: false`** is normal; the script still validates HTTP, filters, and plumbing.
-- With **`openai`** or **`local`**, interpret **`recall_at_k`** in the printed JSON more seriously.
+With filters (same flags as `retrieve`):
+
+```bash
+uv run rag-cli compare \
+  --query "metadata filter jsonb" \
+  --k 10 --ef-search 8 --tenant-id demo \
+  --metadata-filter '{"bench": true, "cluster": 3}'
+```
+
+## Question set (`recall-check`)
+
+JSONL file — one object per line:
+
+```jsonl
+{"id": "a", "query": "your question", "k": 20, "tenant_id": "demo"}
+{"id": "b", "query": "filtered", "metadata_filter": {"section": "returns"}, "k": 10}
+```
+
+Run:
+
+```bash
+uv run rag-cli recall-check \
+  --questions examples/questions.demo.jsonl \
+  --ef-search 40 --min-recall 0.85 --json
+```
+
+Exit codes: **0** pass, **1** gate or HTTP failure, **2** bad file / usage.
+
+**Sweep** the smallest `ef_search` that meets `--min-recall`:
+
+```bash
+uv run rag-cli recall-check \
+  --questions examples/questions.demo.jsonl \
+  --sweep-ef 8,16,40,96,200 \
+  --min-recall 0.9 --json
+```
+
+## Planner caveat (`explain`)
+
+Fast retrieves send `explain: true`. If the plan reports **`vector_index_used: false`** (common when filters shrink the candidate set), perfect recall does **not** prove `ef_search` is tuned — Postgres may be sorting without HNSW.
+
+## Iterative scan (pgvector >= 0.8)
+
+On filtered workloads, try:
+
+```bash
+uv run rag-cli recall-check \
+  --questions examples/questions.demo.jsonl \
+  --ef-search 40 \
+  --iterative-scan relaxed_order \
+  --json
+```
+
+Requires `pgvector/pgvector:0.8.7-pg16` or newer (see `docker-compose.yml`).
+
+## Legacy script
+
+[scripts/eval_recall.py](../../scripts/eval_recall.py) still ingests a tiny fixed set and checks **`doc_id`** hits — useful as a smoke test, not an oracle comparison.
 
 ## Reference
 
-[scripts/eval_recall.py](../../scripts/eval_recall.py)
+- [src/rag/recall.py](../../src/rag/recall.py) — scoring helpers
+- [examples/questions.demo.jsonl](../../examples/questions.demo.jsonl)

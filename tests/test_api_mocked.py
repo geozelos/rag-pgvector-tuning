@@ -22,11 +22,13 @@ def test_health_ok(http_client_mock_db: tuple[TestClient, object]) -> None:
 
 def test_ready_ok(http_client_mock_db: tuple[TestClient, object]) -> None:
     client, conn = http_client_mock_db
-    conn.fetchval = AsyncMock(side_effect=[1, True, True])
+    conn.fetchval = AsyncMock(side_effect=[1, True, "0.8.7", True])
     r = client.get("/ready")
     assert r.status_code == 200
     body = r.json()
-    assert body == {"status": "ready", "checks": {"database": True, "pgvector": True, "chunks_table": True}}
+    assert body["status"] == "ready"
+    assert body["checks"] == {"database": True, "pgvector": True, "chunks_table": True}
+    assert body["pgvector_version"] == "0.8.7"
 
 
 def test_ready_503_when_pgvector_missing(http_client_mock_db: tuple[TestClient, object]) -> None:
@@ -139,7 +141,7 @@ def test_empty_bearer_does_not_fallback_to_x_api_key(
 def test_health_and_ready_skip_api_key(http_client_mock_db_with_api_key: tuple[TestClient, object]) -> None:
     client, conn = http_client_mock_db_with_api_key
     assert client.get("/health").status_code == 200
-    conn.fetchval = AsyncMock(side_effect=[1, True, True])
+    conn.fetchval = AsyncMock(side_effect=[1, True, "0.8.7", True])
     assert client.get("/ready").status_code == 200
 
 
@@ -413,6 +415,47 @@ def test_retrieve_per_request_hnsw_ef_search_out_of_bounds(
     r = client.post("/retrieve", json={"query": "q", "k": 3, "hnsw_ef_search": 4})
     assert r.status_code == 400
     assert r.json()["detail"] == "Invalid runtime search override."
+
+
+def test_retrieve_explain_includes_plan_summary(http_client_mock_db: tuple[TestClient, object]) -> None:
+    client, conn = http_client_mock_db
+    plan_json = [{"Plan": {"Node Type": "Index Scan", "Index Name": "chunks_embedding_hnsw"}}]
+    conn.fetch = AsyncMock(
+        side_effect=[
+            [{0: plan_json}],
+            [{"id": 1, "doc_id": "d", "chunk_index": 0, "content": "c", "metadata": {}, "cosine_sim": 0.9}],
+        ]
+    )
+    r = client.post("/retrieve", json={"query": "q", "k": 3, "explain": True})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["plan"]["vector_index_used"] is True
+    assert conn.fetch.await_count == 2
+
+
+def test_retrieve_iterative_scan_sets_session(http_client_mock_db: tuple[TestClient, object]) -> None:
+    client, conn = http_client_mock_db
+    r = client.post(
+        "/retrieve",
+        json={"query": "q", "k": 3, "hnsw_iterative_scan": "relaxed_order"},
+    )
+    assert r.status_code == 200
+    assert r.json()["hnsw_iterative_scan"] == "relaxed_order"
+    executed = [(c.args[0], c.args[1] if len(c.args) > 1 else None) for c in conn.execute.await_args_list]
+    assert any("hnsw.iterative_scan" in str(sql) and val == "relaxed_order" for sql, val in executed)
+
+
+def test_retrieve_iterative_scan_rejected_on_old_pgvector(
+    http_client_mock_db: tuple[TestClient, object],
+) -> None:
+    client, _conn = http_client_mock_db
+    client.app.state.pgvector_version = "0.7.4"
+    r = client.post(
+        "/retrieve",
+        json={"query": "q", "k": 3, "hnsw_iterative_scan": "relaxed_order"},
+    )
+    assert r.status_code == 400
+    assert "0.8.0" in r.json()["detail"]
 
 
 def test_retrieve_exact_rejects_hnsw_ef_search(

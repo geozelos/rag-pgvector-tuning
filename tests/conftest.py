@@ -73,6 +73,7 @@ def http_client_mock_db(
 
     app = main_mod.create_app(main_mod._settings)
     with TestClient(app) as client:
+        client.app.state.pgvector_version = "0.8.7"
         yield client, conn
 
 
@@ -99,4 +100,5 @@ def http_client_mock_db_with_api_key(
 
     app = main_mod.create_app(settings)
     with TestClient(app) as client:
+        client.app.state.pgvector_version = "0.8.7"
         yield client, conn

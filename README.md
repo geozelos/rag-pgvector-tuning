@@ -97,6 +97,36 @@ Then see what a fast search would hide from your model:
 uv run rag-cli compare --query "Your question" --k 10 --ef-search 8 --tenant-id mine
 ```
 
+## Check a whole question set
+
+Run the same exact-vs-fast check across many questions (JSONL file). Use this before you tune prompts — it surfaces silent retrieval drops under real filters.
+
+```bash
+uv run rag-cli recall-check \
+  --questions examples/questions.demo.jsonl \
+  --ef-search 40 --k 20 --tenant-id demo \
+  --min-recall 0.85 --json
+```
+
+Each line in the questions file is one JSON object: `query` (required), optional `id`, `k`, `tenant_id`, `source_type`, `metadata_filter`.
+
+CI-style gate (exit `1` when recall falls below the threshold):
+
+```bash
+uv run rag-cli recall-check \
+  --questions examples/questions.demo.jsonl \
+  --ef-search 40 --min-recall 0.85
+```
+
+Find the smallest `ef_search` that still meets your bar:
+
+```bash
+uv run rag-cli recall-check \
+  --questions examples/questions.demo.jsonl \
+  --sweep-ef 8,16,40,96,200 \
+  --min-recall 0.9 --json
+```
+
 ## For engineers
 
 The chart below is the same lab run, with the usual names: p50 latency and recall@k against an oracle. The oracle is the exact top-k row ids from a sequential scan (`exact=true`). Recall is the mean fraction of those ids that HNSW returned. `make demo` rebuilds a modest HNSW (`m=6`, `ef_construction=16`, k=20) so the knob is visible on 10k rows.
@@ -151,6 +181,8 @@ OpenAPI: [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs)
 | **Inspectable stack** | FastAPI + PostgreSQL + pgvector — migrations, SQL, handlers |
 | **Latency × recall demo** | `make demo` writes a shareable chart (ASCII + optional PNG) |
 | **Passage diff** | `make compare` lists passages the fast search dropped |
+| **Batch recall gate** | `rag-cli recall-check` over a JSONL question set with `--min-recall` |
+| **Rank-aware misses** | Compare output flags top-3 drops and reports weighted recall |
 | **YAML search profiles** | HNSW / IVFFlat defaults, runtime overrides, guardrails |
 | **Pluggable embeddings** | `demo` (offline feature-hash), or OpenAI-compatible / local HTTP |
 | **Recipes** | [docs/](docs/README.md) — load testing, IVFFlat, hardening |
@@ -175,6 +207,7 @@ make help                  # list targets
 make up / make down
 make demo                  # seed + latency×recall chart
 make compare               # passages a fast search misses vs exact top-k
+make recall-check          # batch recall on examples/questions.demo.jsonl
 make benchmark-latency     # longer load-based latency sweep
 make test / make integration / make security
 ```
@@ -187,6 +220,7 @@ make test / make integration / make security
 uv run rag-cli retrieve --query "What is ef_search?" --k 5 --tenant-id demo
 uv run rag-cli retrieve --query "What is ef_search?" --k 5 --tenant-id demo --ef-search 96
 uv run rag-cli compare --query "What is ef_search?" --k 10 --ef-search 8 --tenant-id demo
+uv run rag-cli recall-check --questions examples/questions.demo.jsonl --ef-search 40 --min-recall 0.85
 uv run rag-cli tune-step --auto-apply
 ```
 

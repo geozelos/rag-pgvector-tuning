@@ -12,5 +12,6 @@ rollback_ingest_backlog_threshold_batches: 3
 canary_fraction: 0.0
 whitelist_runtime_params:
   - hnsw.ef_search
+  - hnsw.iterative_scan
   - ivfflat.probes
 target_p99_latency_ms: 120

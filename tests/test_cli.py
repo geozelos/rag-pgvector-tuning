@@ -265,6 +265,7 @@ def test_cli_compare_text_lists_missed(monkeypatch: pytest.MonkeyPatch, capsys: 
                 {
                     "duration_ms": 1.1,
                     "results": [{"id": 1, "doc_id": "doc-a", "chunk_index": 0, "content": "kept"}],
+                    "plan": {"vector_index_used": True, "top_node": "Index Scan chunks via chunks_embedding_hnsw"},
                 }
             )
 
@@ -282,8 +283,9 @@ def test_cli_compare_text_lists_missed(monkeypatch: pytest.MonkeyPatch, capsys: 
     assert 'Question: "where is the policy"  k=10' in out
     assert "Fast search (ef_search=8): 1.1 ms" in out
     assert "Full search: 14.2 ms" in out
-    assert "Found 1 of 2 passages the full search returns." in out
-    assert '#2  doc-a / chunk 2   "the missed bit"' in out
+    assert "Found 1 of 2 passages" in out
+    assert "recall" in out
+    assert '#2 !  doc-a / chunk 2   "the missed bit"' in out
 
 
 def test_cli_compare_http_error_stops(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
@@ -309,6 +311,50 @@ def test_cli_compare_http_error_stops(monkeypatch: pytest.MonkeyPatch, capsys: p
     assert err["status_code"] == 500
 
 
+def test_cli_recall_check_gate_passes(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    class FakeClient:
+        def __init__(self, *a: object, **k: object) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+        def post(self, path: str, json: dict | None = None, params: dict | None = None) -> _OkJsonResp:
+            assert path == "/retrieve"
+            if json and json.get("exact"):
+                return _OkJsonResp(
+                    {
+                        "duration_ms": 5,
+                        "results": [{"id": 1}, {"id": 2}],
+                    }
+                )
+            return _OkJsonResp(
+                {
+                    "duration_ms": 1,
+                    "results": [{"id": 1}, {"id": 2}],
+                    "plan": {"vector_index_used": True},
+                }
+            )
+
+    monkeypatch.setattr(cli_mod.httpx, "Client", FakeClient)
+
+    import os
+    import tempfile
+
+    with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as f:
+        f.write('{"id": "a", "query": "hello", "k": 2}\n')
+        path = f.name
+    try:
+        code = cli_mod.main(
+            ["recall-check", "--questions", path, "--ef-search", "8", "--min-recall", "0.5", "--json"]
+        )
+    finally:
+        os.unlink(path)
+    assert code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["summary"]["mean_recall"] == 1.0
+
+
 def test_cli_compare_json(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     class FakeClient:
         def __init__(self, *a: object, **k: object) -> None:
@@ -320,7 +366,13 @@ def test_cli_compare_json(monkeypatch: pytest.MonkeyPatch, capsys: pytest.Captur
         def post(self, path: str, json: dict | None = None, params: dict | None = None) -> _OkJsonResp:
             if json and json.get("exact"):
                 return _OkJsonResp({"duration_ms": 3, "results": []})
-            return _OkJsonResp({"duration_ms": 1, "results": []})
+            return _OkJsonResp(
+                {
+                    "duration_ms": 1,
+                    "results": [],
+                    "plan": {"vector_index_used": True, "top_node": "hnsw"},
+                }
+            )
 
     monkeypatch.setattr(cli_mod.httpx, "Client", FakeClient)
     code = cli_mod.main(["compare", "--query", "q", "--json"])

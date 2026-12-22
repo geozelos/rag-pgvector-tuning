@@ -79,6 +79,12 @@
             "title": "Exact",
             "type": "boolean"
           },
+          "explain": {
+            "default": false,
+            "description": "When true (non-exact retrieves only), include a plan summary showing whether the query used the vector ANN index.",
+            "title": "Explain",
+            "type": "boolean"
+          },
           "hnsw_ef_search": {
             "anyOf": [
               {
@@ -90,6 +96,23 @@
             ],
             "description": "Per-request HNSW ef_search for this retrieve only. Must be within tuner_guardrails.yaml bounds and on the runtime whitelist. Does not change process-wide PATCH /config/runtime-search. Rejected when exact is true or the active profile is not HNSW.",
             "title": "Hnsw Ef Search"
+          },
+          "hnsw_iterative_scan": {
+            "anyOf": [
+              {
+                "enum": [
+                  "off",
+                  "relaxed_order",
+                  "strict_order"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Per-request HNSW iterative_scan (pgvector >= 0.8). Rejected when exact=true or index_family is not hnsw.",
+            "title": "Hnsw Iterative Scan"
           },
           "k": {
             "default": 10,
@@ -224,7 +247,7 @@
   "info": {
     "description": "RAG retrieval demo: PostgreSQL pgvector + YAML-driven search parameter tuning.",
     "title": "rag-pgvector-tuning",
-    "version": "1.6.1"
+    "version": "1.7.0"
   },
   "openapi": "3.1.0",
   "paths": {

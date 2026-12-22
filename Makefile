@@ -73,16 +73,16 @@ benchmark-latency: ## Run ef_search latency benchmark and write docs/benchmarks/
 
 .PHONY: demo
 demo: ## Lab wow: seed + modest HNSW rebuild + latency×recall chart (API must be up)
-	@uv run python -c "import time,httpx;\
-u='http://127.0.0.1:8000/ready';\
-\
-[(time.sleep(1), None) for _ in range(60) if httpx.get(u,timeout=2).status_code!=200];\
-assert httpx.get(u,timeout=2).status_code==200, 'API not ready'"
+	uv run python scripts/demo_latency_recall.py --wait-only
 	uv run python scripts/seed_demo_corpus.py --chunks 10000 --tenant-id demo
 	uv run python scripts/rebuild_demo_hnsw.py --m 6 --ef-construction 16
-	uv run --with pillow python scripts/demo_latency_recall.py --sync-readme --corpus-chunks 10000 --k 20 --hnsw-m 6 --ef-construction 16
+	uv run --with pillow python scripts/demo_latency_recall.py --corpus-chunks 10000 --k 20 --hnsw-m 6 --ef-construction 16
 	@echo ""
 	@echo "Chart: docs/assets/latency-recall-chart.txt (and .png if Pillow installed)"
+	@echo "This demo leaves a deliberately weak HNSW index (m=6, ef_construction=16)."
+	@echo "Rebuild the default index before loading your own documents:"
+	@echo "  uv run python scripts/rebuild_demo_hnsw.py --m 16 --ef-construction 64"
+	@echo "Stop the stack with: make down"
 
 .PHONY: readme-assets
 readme-assets: ## Regenerate docs/assets/*.png from live retrieve responses
@@ -97,5 +97,5 @@ recall-check: ## Batch recall vs exact oracle on examples/questions.demo.jsonl (
 .PHONY: compare
 compare: ## Show passages a fast search misses versus the exact top-k (API must be up)
 	uv run rag-cli compare \
-		--query "HNSW ef_search latency recall approximate nearest neighbor pgvector query exploration" \
-		--k 20 --ef-search 8 --tenant-id demo
+		--query "PostgreSQL pgvector embedding metadata filter jsonb" \
+		--k 20 --ef-search 20 --tenant-id demo

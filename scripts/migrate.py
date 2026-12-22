@@ -23,16 +23,20 @@ import asyncpg
 
 
 def split_sql(sql: str) -> list[str]:
-    """Split on semicolon; migrations omit semicolons inside string literals."""
+    """Split on semicolon; migrations omit semicolons inside string literals.
+
+    Full-line ``--`` comments are removed first so a semicolon in a comment
+    cannot break the following statement.
+    """
+    lines: list[str] = []
+    for ln in sql.splitlines():
+        stripped = ln.strip()
+        if not stripped or stripped.startswith("--"):
+            continue
+        lines.append(ln)
     parts: list[str] = []
-    for chunk in sql.split(";"):
-        lines = []
-        for ln in chunk.splitlines():
-            stripped = ln.strip()
-            if not stripped or stripped.startswith("--"):
-                continue
-            lines.append(ln)
-        stmt = "\n".join(lines).strip()
+    for chunk in "\n".join(lines).split(";"):
+        stmt = chunk.strip()
         if stmt:
             parts.append(stmt)
     return parts

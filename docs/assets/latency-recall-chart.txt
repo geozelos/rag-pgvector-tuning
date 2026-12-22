@@ -1,11 +1,12 @@
-ef_search → latency (p50) and recall@k vs oracle
+ef_search: how far the fast index looks
 
-    ef    p50_ms   recall  latency bar / recall bar
+    ef   time_ms   found   worst  time bar / found bar
 ------------------------------------------------------------------------
-     8     0.826    0.400  L|░░░░░░░░░░░░░░░░░░░░| R|████████░░░░░░░░░░░░|
-    16     0.994    0.740  L|██████░░░░░░░░░░░░░░| R|███████████████░░░░░|
-    40     1.129    0.900  L|██████████░░░░░░░░░░| R|██████████████████░░|
-    96     1.433    0.980  L|████████████████████| R|████████████████████|
-   200     1.122    0.980  L|██████████░░░░░░░░░░| R|████████████████████|
+    20     0.605   0.310   0.000  T|██████████████████░░| F|██████░░░░░░░░░░░░░░|
+    40     0.629   0.310   0.000  T|██████████████████░░| F|██████░░░░░░░░░░░░░░|
+    96     0.685   0.310   0.000  T|████████████████████| F|██████░░░░░░░░░░░░░░|
+   200     0.678   0.315   0.000  T|████████████████████| F|██████░░░░░░░░░░░░░░|
 
-L = p50 duration_ms (relative) · R = mean |hit∩oracle| / |oracle| over gold queries
+T = median search time in ms, bar starts at zero
+F = average share of the full-search passages the fast search found
+worst = the question that found the smallest share

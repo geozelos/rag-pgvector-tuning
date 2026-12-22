@@ -353,6 +353,228 @@ def test_cli_recall_check_gate_passes(monkeypatch: pytest.MonkeyPatch, capsys: p
     assert code == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["summary"]["mean_recall"] == 1.0
+    assert payload["summary"]["questions"] == 1
+    assert payload["summary"]["index_not_used"] == 0
+
+
+def _write_questions(lines: list[str]) -> str:
+    import tempfile
+
+    with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as f:
+        f.write("\n".join(lines) + "\n")
+        return f.name
+
+
+def _plan_client(used_by_query: dict[str, bool], default_used: bool = True) -> type:
+    class FakeClient:
+        def __init__(self, *a: object, **k: object) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+        def post(self, path: str, json: dict | None = None, params: dict | None = None) -> _OkJsonResp:
+            if json and json.get("exact"):
+                return _OkJsonResp({"duration_ms": 5, "results": [{"id": 1}]})
+            used = used_by_query.get((json or {}).get("query"), default_used)
+            return _OkJsonResp(
+                {"duration_ms": 1, "results": [{"id": 1}], "plan": {"vector_index_used": used}}
+            )
+
+    return FakeClient
+
+
+def _run_recall_check(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    client_cls: type,
+    lines: list[str],
+    *flags: str,
+) -> tuple[int, str]:
+    import os
+
+    monkeypatch.setattr(cli_mod.httpx, "Client", client_cls)
+    path = _write_questions(lines)
+    try:
+        code = cli_mod.main(["recall-check", "--questions", path, *flags])
+    finally:
+        os.unlink(path)
+    return code, capsys.readouterr().out
+
+
+_TWO_QUESTIONS = [
+    '{"id": "ann", "query": "uses-index", "k": 1}',
+    '{"id": "btree", "query": "filtered", "k": 1}',
+]
+
+
+def test_cli_recall_check_exact_plan_passes_gate(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, out = _run_recall_check(
+        monkeypatch,
+        capsys,
+        _plan_client({"filtered": False}),
+        _TWO_QUESTIONS,
+        "--min-recall",
+        "0.9",
+        "--json",
+    )
+    assert code == 0
+    summary = json.loads(out)["summary"]
+    assert summary["measured"] == 2
+    assert summary["index_not_used"] == 1
+    assert summary["mean_recall"] == 1.0
+
+
+def test_cli_recall_check_require_index_fails_on_exact_plan(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, out = _run_recall_check(
+        monkeypatch,
+        capsys,
+        _plan_client({"filtered": False}),
+        _TWO_QUESTIONS,
+        "--min-recall",
+        "0.9",
+        "--require-index",
+    )
+    assert code == 1
+    assert "1 question(s) did not use the vector ANN index" in out
+
+
+def test_cli_recall_check_sweep_recommends_nothing_without_index(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, out = _run_recall_check(
+        monkeypatch,
+        capsys,
+        _plan_client({}, default_used=False),
+        _TWO_QUESTIONS,
+        "--sweep-ef",
+        "8,40",
+        "--min-recall",
+        "0.9",
+    )
+    assert code == 0
+    assert "No ef_search recommended" in out
+    assert "Smallest ef_search" not in out
+
+
+def test_cli_recall_check_fails_below_min_recall(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    class FakeClient:
+        def __init__(self, *a: object, **k: object) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+        def post(self, path: str, json: dict | None = None, params: dict | None = None) -> _OkJsonResp:
+            if json and json.get("exact"):
+                return _OkJsonResp({"duration_ms": 5, "results": [{"id": 1}, {"id": 2}]})
+            return _OkJsonResp(
+                {
+                    "duration_ms": 1,
+                    "results": [{"id": 1}],
+                    "plan": {"vector_index_used": True},
+                }
+            )
+
+    monkeypatch.setattr(cli_mod.httpx, "Client", FakeClient)
+    import os
+
+    path = _write_questions(['{"id": "a", "query": "hello", "k": 2}'])
+    try:
+        code = cli_mod.main(
+            ["recall-check", "--questions", path, "--ef-search", "8", "--min-recall", "0.9", "--json"]
+        )
+    finally:
+        os.unlink(path)
+    assert code == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["summary"]["mean_recall"] == 0.5
+
+
+def test_cli_recall_check_sweep_uses_weighted_gate(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    class FakeClient:
+        def __init__(self, *a: object, **k: object) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+        def post(self, path: str, json: dict | None = None, params: dict | None = None) -> _OkJsonResp:
+            if json and json.get("exact"):
+                return _OkJsonResp({"duration_ms": 5, "results": [{"id": 1}, {"id": 2}]})
+            ef = (json or {}).get("hnsw_ef_search")
+            # ef 8 keeps rank 2 only (weighted recall low); ef 40 keeps both.
+            results = [{"id": 1}, {"id": 2}] if ef == 40 else [{"id": 2}]
+            return _OkJsonResp(
+                {
+                    "duration_ms": 1.5 if ef == 40 else 1.0,
+                    "results": results,
+                    "plan": {"vector_index_used": True},
+                }
+            )
+
+    monkeypatch.setattr(cli_mod.httpx, "Client", FakeClient)
+    import os
+
+    path = _write_questions(['{"id": "a", "query": "hello", "k": 2}'])
+    try:
+        code = cli_mod.main(
+            [
+                "recall-check",
+                "--questions",
+                path,
+                "--sweep-ef",
+                "8,40",
+                "--min-weighted-recall",
+                "0.9",
+                "--json",
+            ]
+        )
+    finally:
+        os.unlink(path)
+    assert code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["smallest_ef_meeting_min_recall"] == 40
+    assert payload["summary"]["questions"] == 1
+    assert payload["summary"]["measured"] == 1
+    assert payload["sweep"][0]["passed"] is False
+    assert payload["sweep"][1]["passed"] is True
+
+
+def test_cli_recall_check_duplicate_ids_exit_2(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    class FakeClient:
+        def __init__(self, *a: object, **k: object) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(cli_mod.httpx, "Client", FakeClient)
+    import os
+
+    path = _write_questions(
+        [
+            '{"id": "dup", "query": "one", "k": 1}',
+            '{"id": "dup", "query": "two", "k": 1}',
+        ]
+    )
+    try:
+        code = cli_mod.main(["recall-check", "--questions", path, "--json"])
+    finally:
+        os.unlink(path)
+    assert code == 2
+    err = json.loads(capsys.readouterr().err)
+    assert "duplicate" in err["error"]
 
 
 def test_cli_compare_json(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
@@ -382,4 +604,77 @@ def test_cli_compare_json(monkeypatch: pytest.MonkeyPatch, capsys: pytest.Captur
     assert payload["found"] == 0
     assert payload["full_count"] == 0
     assert payload["missed"] == []
-    assert payload["hnsw_ef_search"] == 8
+    assert payload["hnsw_ef_search"] == 40
+
+
+def test_compare_text_explains_recall_ceiling_when_ef_below_k() -> None:
+    exact = {"duration_ms": 5.0, "results": [{"id": i} for i in range(1, 21)]}
+    fast = {"duration_ms": 1.0, "results": [{"id": i} for i in range(1, 9)]}
+    report = cli_mod.build_compare_report(query="q", k=20, ef_search=8, exact=exact, fast=fast)
+    assert report["recall_ceiling"] == 0.4
+    text = cli_mod.format_compare_text(report)
+    assert "recall cannot exceed 0.400" in text
+
+
+def test_compare_report_no_ceiling_with_iterative_scan() -> None:
+    exact = {"duration_ms": 5.0, "results": [{"id": i} for i in range(1, 21)]}
+    report = cli_mod.build_compare_report(
+        query="q", k=20, ef_search=8, exact=exact, fast=exact, iterative_scan="relaxed_order"
+    )
+    assert report["recall_ceiling"] is None
+
+
+@pytest.mark.parametrize(("k", "expected_ef"), [(10, 40), (100, 100)])
+def test_cli_compare_default_ef_search_is_never_below_k(
+    monkeypatch: pytest.MonkeyPatch, k: int, expected_ef: int
+) -> None:
+    calls: list[dict] = []
+
+    class FakeClient:
+        def __init__(self, *a: object, **kw: object) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+        def post(self, path: str, json: dict | None = None, params: dict | None = None) -> _OkJsonResp:
+            calls.append(json or {})
+            return _OkJsonResp({"duration_ms": 1, "results": []})
+
+    monkeypatch.setattr(cli_mod.httpx, "Client", FakeClient)
+    assert cli_mod.main(["compare", "--query", "q", "--k", str(k)]) == 0
+    assert calls[1]["hnsw_ef_search"] == expected_ef
+
+
+def test_cli_recall_check_reports_ef_below_k(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    class FakeClient:
+        def __init__(self, *a: object, **k: object) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+        def post(self, path: str, json: dict | None = None, params: dict | None = None) -> _OkJsonResp:
+            if json and json.get("exact"):
+                return _OkJsonResp({"duration_ms": 5, "results": [{"id": i} for i in range(1, 21)]})
+            return _OkJsonResp(
+                {
+                    "duration_ms": 1,
+                    "results": [{"id": i} for i in range(1, 9)],
+                    "plan": {"vector_index_used": True},
+                }
+            )
+
+    code, out = _run_recall_check(
+        monkeypatch, capsys, FakeClient, ['{"id": "a", "query": "q", "k": 20}'], "--ef-search", "8"
+    )
+    assert code == 0
+    assert "ef_search is below k for 1 question(s)" in out
+
+
+def test_recall_check_text_does_not_blame_index_when_all_retrieves_failed() -> None:
+    summary = {"questions": 1, "measured": 0, "index_not_used": 0, "errors": 1}
+    text = cli_mod.format_recall_check_text({"summary": summary, "sweep": [{"summary": summary}]})
+    assert "No ef_search recommended" not in text

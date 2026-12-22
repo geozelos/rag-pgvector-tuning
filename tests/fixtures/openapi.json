@@ -2,7 +2,7 @@
   "components": {
     "schemas": {
       "ChunkIn": {
-        "description": "One text chunk and metadata; ``doc_id`` + ``chunk_index`` form the upsert key.",
+        "description": "One text chunk and metadata; ``tenant_id`` + ``doc_id`` + ``chunk_index`` form the upsert key.",
         "properties": {
           "chunk_index": {
             "default": 0,
@@ -94,7 +94,7 @@
                 "type": "null"
               }
             ],
-            "description": "Per-request HNSW ef_search for this retrieve only. Must be within tuner_guardrails.yaml bounds and on the runtime whitelist. Does not change process-wide PATCH /config/runtime-search. Rejected when exact is true or the active profile is not HNSW.",
+            "description": "Per-request HNSW ef_search for this retrieve only. When omitted, the configured value is raised to k if k is larger, because HNSW returns at most ef_search rows. An explicit value is used as given. Must be within tuner_guardrails.yaml bounds and on the runtime whitelist. Does not change process-wide PATCH /config/runtime-search. Rejected when exact is true or the active profile is not HNSW.",
             "title": "Hnsw Ef Search"
           },
           "hnsw_iterative_scan": {

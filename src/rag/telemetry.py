@@ -77,7 +77,9 @@ class TelemetryCollector:
         with self._lock:
             self._ingest.append(ev)
             if failures > 0:
-                self.ingest_batches_pending_estimate += float(failures)
+                self.ingest_batches_pending_estimate += 1.0
+            elif self.ingest_batches_pending_estimate > 0:
+                self.ingest_batches_pending_estimate -= 1.0
         return self.event_dict(
             "rag.ingest",
             batch_size=batch_size,

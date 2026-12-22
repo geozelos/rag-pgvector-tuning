@@ -78,6 +78,35 @@ def test_cors_allowlist_sets_allow_origin(monkeypatch: pytest.MonkeyPatch) -> No
         assert r.headers.get("access-control-allow-origin") == "https://frontend.example"
 
 
+def test_cors_preflight_succeeds_when_api_key_is_required(monkeypatch: pytest.MonkeyPatch) -> None:
+    import rag.main as main_mod
+
+    conn = FakeConn()
+
+    async def _create_pool(*_a: object, **_k: object) -> FakePool:
+        return FakePool(conn)
+
+    monkeypatch.setattr(main_mod, "asyncpg", SimpleNamespace(create_pool=_create_pool))
+
+    settings = Settings(
+        cors_origins="https://frontend.example",
+        api_key="test-secret-key",
+        database_url="postgresql://mock/mock",
+    )
+    app = create_app(settings)
+    with TestClient(app) as client:
+        r = client.options(
+            "/retrieve",
+            headers={
+                "Origin": "https://frontend.example",
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "x-api-key,content-type",
+            },
+        )
+    assert r.status_code == 200
+    assert r.headers.get("access-control-allow-origin") == "https://frontend.example"
+
+
 @pytest.fixture
 def client_rate_limit_one(monkeypatch: pytest.MonkeyPatch) -> tuple[TestClient, FakeConn]:
     import rag.main as main_mod
@@ -101,3 +130,27 @@ def test_rate_limit_applies_to_api_routes(client_rate_limit_one: tuple[TestClien
     assert client.get("/health").status_code == 200
     assert client.get("/telemetry/summary").status_code == 200
     assert client.get("/telemetry/summary").status_code == 429
+
+
+def test_rate_limit_counts_rejected_api_keys(monkeypatch: pytest.MonkeyPatch) -> None:
+    import rag.main as main_mod
+
+    conn = FakeConn()
+
+    async def _create_pool(*_a: object, **_k: object) -> FakePool:
+        return FakePool(conn)
+
+    monkeypatch.setattr(main_mod, "asyncpg", SimpleNamespace(create_pool=_create_pool))
+
+    settings = Settings(
+        rate_limit_per_minute=2,
+        api_key="test-secret-key",
+        database_url="postgresql://mock/mock",
+    )
+    app = create_app(settings)
+    with TestClient(app) as client:
+        codes = [
+            client.post("/retrieve", json={"query": "q"}, headers={"X-API-Key": "wrong"}).status_code
+            for _ in range(3)
+        ]
+    assert codes == [401, 401, 429]

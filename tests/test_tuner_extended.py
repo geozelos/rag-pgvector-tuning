@@ -39,6 +39,27 @@ def test_recommend_ingest_backlog_gate() -> None:
     assert "backlog" in rec["reason"]
 
 
+def test_recommend_recovers_after_failed_ingest_then_successes() -> None:
+    tuner = _hnsw_tuner()
+    telemetry = TelemetryCollector()
+    telemetry.emit_ingest(batch_size=5, duration_ms=1.0, failures=5)
+    for _ in range(3):
+        telemetry.emit_ingest(batch_size=5, duration_ms=1.0, failures=0)
+    for _ in range(20):
+        telemetry.emit_retrieve(
+            duration_ms=50.0,
+            k=5,
+            index_family="hnsw",
+            ef_search=40,
+            ivfflat_probes=None,
+            filter_tenant_id=None,
+            filter_source_type=None,
+        )
+    rec = tuner.recommend(telemetry)
+    assert rec.get("rollback_signal") is not True
+    assert "backlog" not in rec["reason"]
+
+
 def test_recommend_insufficient_without_samples() -> None:
     tuner = _hnsw_tuner()
     telemetry = TelemetryCollector()

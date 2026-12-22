@@ -74,4 +74,4 @@ jobs:
         run: uv sync --group dev
 
       - name: Integration tests (PostgreSQL + pgvector)
-        run: uv run pytest tests/test_integration_api.py -m integration -q --no-cov
+        run: uv run pytest tests/test_integration_api.py tests/test_integration_plan_cache.py -m integration -q --no-cov

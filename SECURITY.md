@@ -21,7 +21,7 @@ Mappings are **qualitative** (code inspection). Earlier revisions used **OWASP T
 - **`tenant_id` / `source_type` / `metadata_filter` are optional filters** on `POST /retrieve` — omitting them returns hits across **all** rows (`src/rag/main.py`). When **`REQUIRE_TENANT_ID=true`**, `tenant_id` becomes mandatory (**400** if missing).
 - Any authenticated caller (when **`RAG_API_KEY`** / **`API_KEY`** is set) shares **one global secret** — **no RBAC**, **no per-tenant API keys**, **no JWT scopes**. With **no API key configured**, every route except **`GET /health`** and **`GET /ready`** remains **anonymous full access**.
 - **`GET /health`** and **`GET /ready`** are **always unauthenticated** (for probes); **`/ready`** does not grant data access but confirms DB/pgvector/table readiness.
-- **Ingest** can **overwrite** chunks by `(doc_id, chunk_index)` for **any** declared tenant string — multi-tenancy is **client-declared**, not cryptographically enforced.
+- **Ingest** can **overwrite** chunks by `(tenant_id, doc_id, chunk_index)` for **any** declared tenant string — multi-tenancy is **client-declared**, not cryptographically enforced.
 - **`PATCH /config/runtime-search`**, **`POST /tuner/*`**, **`POST /telemetry/ingest-backlog/clear`** affect **global** tuning/telemetry state for the process.
 - **`POST /retrieve` `hnsw_ef_search`** is a **per-request** session knob (same guardrails/whitelist as the PATCH). It does **not** mutate process state, but any caller who can retrieve can still sweep `ef_search` within bounds. The field is **rejected (400)** when `exact=true` or the active profile is not HNSW.
 - **OpenAPI `/docs` and `/redoc`** expose the attack surface — disable with **`DISABLE_OPENAPI_UI=true`** when exposing the API beyond trusted networks.
@@ -41,7 +41,7 @@ Mappings are **qualitative** (code inspection). Earlier revisions used **OWASP T
 - **Postgres** published on host port **5433** in `docker-compose.yml` — avoid unintended exposure beyond localhost.
 - **Default DB credentials** (`rag` / `rag`) are documented for dev — **not** for the internet.
 - **Optional CORS allowlist** via **`CORS_ORIGINS`** (comma-separated). When unset, FastAPI defaults apply.
-- **Optional in-process rate limit** via **`RATE_LIMIT_PER_MINUTE`** (per client IP, **single worker only**). For real deployments prefer an **API gateway** or reverse-proxy token bucket (see snippet below).
+- **Optional in-process rate limit** via **`RATE_LIMIT_PER_MINUTE`** (per client IP, **single worker only**). Rejected API keys count toward the limit. For real deployments prefer an **API gateway** or reverse-proxy token bucket (see snippet below).
 - **Positive control:** **`GET /ready`** checks connectivity, **`vector`** extension, and **`public.chunks`** — helps orchestrators avoid routing traffic before migrations (does **not** replace auth).
 
 **Mitigations**

@@ -79,6 +79,7 @@ def load_questions_jsonl(
 ) -> list[dict[str, Any]]:
     """Parse JSONL question fixtures; per-line fields override CLI defaults."""
     out: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
     for line_no, line in enumerate(raw.splitlines(), start=1):
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
@@ -95,8 +96,12 @@ def load_questions_jsonl(
         qid = row.get("id")
         if qid is None:
             qid = f"q{line_no}"
+        qid_s = str(qid)
+        if qid_s in seen_ids:
+            raise ValueError(f"line {line_no}: duplicate question id {qid_s!r}")
+        seen_ids.add(qid_s)
         item: dict[str, Any] = {
-            "id": str(qid),
+            "id": qid_s,
             "query": query,
             "k": int(row["k"]) if "k" in row else default_k,
             "tenant_id": row.get("tenant_id", default_tenant_id),

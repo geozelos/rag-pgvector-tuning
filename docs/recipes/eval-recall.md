@@ -7,17 +7,19 @@
 ```bash
 uv run rag-cli compare \
   --query "What is ef_search?" \
-  --k 10 --ef-search 8 --tenant-id demo
+  --k 10 --ef-search 16 --tenant-id demo
 ```
 
-Output includes **recall**, **weighted recall** (1/rank weighting), and a **WARNING** when a top-3 exact passage is missing.
+Output includes **recall**, **weighted recall** (1/rank weighting), and a **WARNING** when a top-3 exact passage is missing. Without `--ef-search`, `compare` uses 40, or `k` if larger.
+
+**Keep `ef_search` >= `k`.** HNSW returns at most `ef_search` rows, so a smaller value caps recall at `ef_search / k`. The CLI warns about this. `/retrieve` raises a configured default to `k` on its own, but uses a per-request value as given and flags it with `ef_search_below_k`. Iterative scan is not capped.
 
 With filters (same flags as `retrieve`):
 
 ```bash
 uv run rag-cli compare \
   --query "metadata filter jsonb" \
-  --k 10 --ef-search 8 --tenant-id demo \
+  --k 10 --ef-search 16 --tenant-id demo \
   --metadata-filter '{"bench": true, "cluster": 3}'
 ```
 
@@ -38,14 +40,16 @@ uv run rag-cli recall-check \
   --ef-search 40 --min-recall 0.85 --json
 ```
 
-Exit codes: **0** pass, **1** gate or HTTP failure, **2** bad file / usage.
+Exit codes: **0** pass, **1** gate or HTTP failure, **2** bad file / usage / duplicate question ids.
 
-**Sweep** the smallest `ef_search` that meets `--min-recall`:
+When `--min-recall` or `--min-weighted-recall` is set, every question must meet the threshold (worst-case, not the mean). A question answered without the vector index returns exact results, so it passes and is reported as a warning. `--require-index` fails it instead. `--sweep-ef` reports the smallest passing `ef_search` at which the vector index was used, and recommends nothing if it was never used.
+
+**Sweep** the smallest `ef_search` that meets `--min-recall` and/or `--min-weighted-recall`:
 
 ```bash
 uv run rag-cli recall-check \
   --questions examples/questions.demo.jsonl \
-  --sweep-ef 8,16,40,96,200 \
+  --sweep-ef 20,40,96,200 \
   --min-recall 0.9 --json
 ```
 

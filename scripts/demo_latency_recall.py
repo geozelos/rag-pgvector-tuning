@@ -19,6 +19,7 @@ Writes:
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import statistics
 import subprocess
@@ -31,19 +32,24 @@ from typing import Any
 import httpx
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_EF_VALUES = (8, 16, 40, 96, 200)
+DEFAULT_K = 20
+# HNSW returns at most ef_search rows, so values below k would only chart that cap.
+DEFAULT_EF_VALUES = (20, 40, 96, 200)
 SEED_SCRIPT = REPO_ROOT / "scripts" / "seed_demo_corpus.py"
 RECALL_METHOD = "exact_seqscan_topk_row_id"
 
 
 def _gold_queries() -> tuple[dict[str, str], ...]:
-    """One query per seed cluster stem so recall tracks the similarity ladder."""
+    """One query per pair of seed topics; questions spanning two topics are harder for HNSW."""
     scripts = str(REPO_ROOT / "scripts")
     if scripts not in sys.path:
         sys.path.insert(0, scripts)
     from seed_demo_corpus import CLUSTER_STEMS
 
-    return tuple({"query": stem} for stem in CLUSTER_STEMS)
+    return tuple(
+        {"query": " ".join(a.split()[:3] + b.split()[:3])}
+        for a, b in itertools.combinations(CLUSTER_STEMS, 2)
+    )
 
 
 def _headers(api_key: str | None) -> dict[str, str] | None:
@@ -118,15 +124,14 @@ def _bar(value: float, *, lo: float, hi: float, width: int = 28) -> str:
 
 def _ascii_chart(rows: list[dict[str, Any]]) -> str:
     latencies = [r["p50_ms"] for r in rows if r.get("p50_ms") == r.get("p50_ms")]
-    lat_lo, lat_hi = (min(latencies), max(latencies)) if latencies else (0.0, 1.0)
-    if lat_hi <= lat_lo:
-        lat_hi = lat_lo + 1.0
+    # Bars start at zero so sub-millisecond noise does not look like a trend.
+    lat_lo, lat_hi = 0.0, max(latencies, default=1.0) or 1.0
     rec_lo, rec_hi = 0.0, 1.0
 
     lines = [
-        "ef_search → latency (p50) and recall@k vs oracle",
+        "ef_search: how far the fast index looks",
         "",
-        f"{'ef':>6}  {'p50_ms':>8}  {'recall':>7}  latency bar / recall bar",
+        f"{'ef':>6}  {'time_ms':>8}  {'found':>6}  {'worst':>6}  time bar / found bar",
         "-" * 72,
     ]
     for r in rows:
@@ -136,12 +141,12 @@ def _ascii_chart(rows: list[dict[str, Any]]) -> str:
         lat_bar = _bar(p50, lo=lat_lo, hi=lat_hi, width=20)
         rec_bar = _bar(rec, lo=rec_lo, hi=rec_hi, width=20)
         lines.append(
-            f"{ef:>6}  {p50:8.3f}  {rec:7.3f}  L|{lat_bar}| R|{rec_bar}|"
+            f"{ef:>6}  {p50:8.3f}  {rec:6.3f}  {r['worst_recall_at_k']:6.3f}  T|{lat_bar}| F|{rec_bar}|"
         )
     lines.append("")
-    lines.append(
-        "L = p50 duration_ms (relative) · R = mean |hit∩oracle| / |oracle| over gold queries"
-    )
+    lines.append("T = median search time in ms, bar starts at zero")
+    lines.append("F = average share of the full-search passages the fast search found")
+    lines.append("worst = the question that found the smallest share")
     return "\n".join(lines) + "\n"
 
 
@@ -190,7 +195,7 @@ def _render_png(ascii_text: str, out_path: Path) -> bool:
     lines = source.rstrip("\n").splitlines() or [""]
     title = "rag-pgvector-tuning  ef_search latency x recall"
     line_h = 22 if unicode_ok else 16
-    width = 980
+    width = 1180
     height = 40 + len(lines) * line_h + 24
     img = Image.new("RGB", (width, height), color=(18, 18, 20))
     draw = ImageDraw.Draw(img)
@@ -308,6 +313,7 @@ def _measure_ef(
         "mean_ms": round(statistics.mean(durations), 3) if durations else float("nan"),
         "samples": samples,
         "recall_at_k": round(mean_recall, 3),
+        "worst_recall_at_k": round(min(recalls), 3) if recalls else float("nan"),
         "recall_per_query": [round(x, 3) for x in recalls],
         "recall_queries": len(recalls),
     }
@@ -347,12 +353,13 @@ def _markdown(payload: dict[str, Any], chart: str) -> str:
         "",
         "## Table",
         "",
-        "| `hnsw_ef_search` | p50 (ms) | p99 (ms) | recall@k |",
-        "| --- | ---: | ---: | ---: |",
+        "| `hnsw_ef_search` | p50 (ms) | p99 (ms) | mean recall@k | worst recall@k |",
+        "| --- | ---: | ---: | ---: | ---: |",
     ]
     for row in payload["results"]:
         lines.append(
-            f"| {row['hnsw_ef_search']} | {row['p50_ms']} | {row['p99_ms']} | {row['recall_at_k']} |"
+            f"| {row['hnsw_ef_search']} | {row['p50_ms']} | {row['p99_ms']} "
+            f"| {row['recall_at_k']} | {row['worst_recall_at_k']} |"
         )
     lines.extend(
         [
@@ -395,7 +402,7 @@ def main() -> int:
     parser.add_argument("--tenant-id", default="demo")
     parser.add_argument("--api-key", default=None)
     parser.add_argument("--timeout", type=float, default=60.0)
-    parser.add_argument("--k", type=int, default=10)
+    parser.add_argument("--k", type=int, default=DEFAULT_K)
     parser.add_argument("--hnsw-m", type=int, default=None, help="HNSW m recorded in the report")
     parser.add_argument(
         "--ef-construction",
@@ -431,6 +438,11 @@ def main() -> int:
         action="store_true",
         help="Print sample chart without calling the API",
     )
+    parser.add_argument(
+        "--wait-only",
+        action="store_true",
+        help="Wait until GET /ready returns 200, then exit",
+    )
     parser.add_argument("--json", action="store_true", help="Print JSON payload to stdout")
     args = parser.parse_args()
 
@@ -443,13 +455,19 @@ def main() -> int:
     out_txt = REPO_ROOT / "docs" / "assets" / "latency-recall-chart.txt"
     out_png = REPO_ROOT / "docs" / "assets" / "latency-recall-chart.png"
 
+    if args.wait_only:
+        _wait_ready(args.base_url, args.api_key, args.timeout)
+        return 0
+
     if args.dry_run:
         results = [
-            {"hnsw_ef_search": 8, "p50_ms": 4.2, "p99_ms": 7.1, "recall_at_k": 0.400},
-            {"hnsw_ef_search": 16, "p50_ms": 4.8, "p99_ms": 8.0, "recall_at_k": 0.667},
-            {"hnsw_ef_search": 40, "p50_ms": 5.5, "p99_ms": 9.2, "recall_at_k": 0.867},
-            {"hnsw_ef_search": 96, "p50_ms": 6.8, "p99_ms": 11.0, "recall_at_k": 1.0},
-            {"hnsw_ef_search": 200, "p50_ms": 8.1, "p99_ms": 13.5, "recall_at_k": 1.0},
+            {"hnsw_ef_search": ef, "p50_ms": p50, "p99_ms": p99, "recall_at_k": mean, "worst_recall_at_k": worst}
+            for ef, p50, p99, mean, worst in (
+                (20, 4.2, 7.1, 0.800, 0.400),
+                (40, 4.8, 8.0, 0.867, 0.450),
+                (96, 6.8, 11.0, 0.950, 0.700),
+                (200, 8.1, 13.5, 1.000, 1.000),
+            )
         ]
         chart = _ascii_chart(results)
         payload = {

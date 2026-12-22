@@ -39,3 +39,15 @@ def test_load_questions_jsonl_merges_defaults() -> None:
 def test_load_questions_jsonl_empty_raises() -> None:
     with pytest.raises(ValueError, match="no questions"):
         recall_mod.load_questions_jsonl("# only comments\n", default_k=5)
+
+
+def test_load_questions_jsonl_rejects_duplicate_ids() -> None:
+    raw = '{"id": "same", "query": "one"}\n{"id": "same", "query": "two"}\n'
+    with pytest.raises(ValueError, match="duplicate question id"):
+        recall_mod.load_questions_jsonl(raw, default_k=5)
+
+
+def test_load_questions_jsonl_rejects_generated_id_collision() -> None:
+    raw = '{"query": "first"}\n{"id": "q1", "query": "second"}\n'
+    with pytest.raises(ValueError, match="duplicate question id"):
+        recall_mod.load_questions_jsonl(raw, default_k=5)

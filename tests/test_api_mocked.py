@@ -368,6 +368,7 @@ def test_retrieve_exact_disables_index_scan(http_client_mock_db: tuple[TestClien
     assert body["exact"] is True
     assert body["hnsw_ef_search"] is None
     executed = " ".join(str(c.args[0]) for c in conn.execute.await_args_list)
+    assert "plan_cache_mode" in executed
     assert "enable_indexscan" in executed
     assert "enable_bitmapscan" in executed
 
@@ -378,6 +379,7 @@ def test_retrieve_approx_disables_seqscan(http_client_mock_db: tuple[TestClient,
     assert r.status_code == 200
     assert r.json()["exact"] is False
     executed = " ".join(str(c.args[0]) for c in conn.execute.await_args_list)
+    assert "plan_cache_mode" in executed
     assert "enable_seqscan" in executed
 
 
@@ -422,8 +424,8 @@ def test_retrieve_explain_includes_plan_summary(http_client_mock_db: tuple[TestC
     plan_json = [{"Plan": {"Node Type": "Index Scan", "Index Name": "chunks_embedding_hnsw"}}]
     conn.fetch = AsyncMock(
         side_effect=[
-            [{0: plan_json}],
             [{"id": 1, "doc_id": "d", "chunk_index": 0, "content": "c", "metadata": {}, "cosine_sim": 0.9}],
+            [{0: plan_json}],
         ]
     )
     r = client.post("/retrieve", json={"query": "q", "k": 3, "explain": True})
@@ -431,6 +433,10 @@ def test_retrieve_explain_includes_plan_summary(http_client_mock_db: tuple[TestC
     body = r.json()
     assert body["plan"]["vector_index_used"] is True
     assert conn.fetch.await_count == 2
+    first_sql = str(conn.fetch.await_args_list[0].args[0])
+    second_sql = str(conn.fetch.await_args_list[1].args[0])
+    assert not first_sql.startswith("EXPLAIN")
+    assert second_sql.startswith("EXPLAIN")
 
 
 def test_retrieve_iterative_scan_sets_session(http_client_mock_db: tuple[TestClient, object]) -> None:
@@ -596,3 +602,49 @@ def test_clear_ingest_backlog(http_client_mock_db: tuple[TestClient, object]) ->
     r = client.post("/telemetry/ingest-backlog/clear")
     assert r.status_code == 200
     assert r.json()["status"] == "cleared"
+
+
+def _ef_set_calls(conn: object) -> list[str]:
+    return [c.args[1] for c in conn.execute.await_args_list if "hnsw.ef_search" in c.args[0]]
+
+
+def test_retrieve_raises_default_ef_search_to_k(http_client_mock_db: tuple[TestClient, object]) -> None:
+    client, conn = http_client_mock_db
+    r = client.post("/retrieve", json={"query": "q", "k": 100})
+    assert r.status_code == 200
+    assert r.json()["hnsw_ef_search"] == 100
+    assert "ef_search_below_k" not in r.json()
+    assert _ef_set_calls(conn) == ["100"]
+    assert client.app.state.tuner.overrides.hnsw_ef_search is None
+
+
+def test_retrieve_keeps_explicit_ef_search_below_k_and_flags_it(
+    http_client_mock_db: tuple[TestClient, object],
+) -> None:
+    client, conn = http_client_mock_db
+    r = client.post("/retrieve", json={"query": "q", "k": 20, "hnsw_ef_search": 8})
+    assert r.status_code == 200
+    assert r.json()["hnsw_ef_search"] == 8
+    assert r.json()["ef_search_below_k"] is True
+    assert _ef_set_calls(conn) == ["8"]
+
+
+def test_retrieve_iterative_scan_keeps_default_ef_search(
+    http_client_mock_db: tuple[TestClient, object],
+) -> None:
+    client, conn = http_client_mock_db
+    r = client.post(
+        "/retrieve",
+        json={"query": "q", "k": 100, "hnsw_iterative_scan": "relaxed_order"},
+    )
+    assert r.status_code == 200
+    assert r.json()["hnsw_ef_search"] == 40
+    assert "ef_search_below_k" not in r.json()
+
+
+def test_ingest_upsert_key_includes_tenant(http_client_mock_db: tuple[TestClient, object]) -> None:
+    client, conn = http_client_mock_db
+    r = client.post("/ingest/chunks", json={"chunks": [{"doc_id": "d", "content": "c"}]})
+    assert r.status_code == 200
+    sql = conn.executemany.await_args.args[0]
+    assert "ON CONFLICT (tenant_id, doc_id, chunk_index)" in sql

@@ -10,7 +10,7 @@ Each sweep point sends `hnsw_ef_search` on that `POST /retrieve` only. It does n
 
 | Parameter | Value |
 | --- | --- |
-| Date (UTC) | 2026-10-03 16:54:15 UTC |
+| Date (UTC) | 2026-12-22 14:49:55 UTC |
 | API | `http://127.0.0.1:8000` |
 | Tenant | `demo` |
 | k | 20 |
@@ -22,27 +22,27 @@ Each sweep point sends `hnsw_ef_search` on that `POST /retrieve` only. It does n
 ## Chart
 
 ```
-ef_search → latency (p50) and recall@k vs oracle
+ef_search: how far the fast index looks
 
-    ef    p50_ms   recall  latency bar / recall bar
+    ef   time_ms   found   worst  time bar / found bar
 ------------------------------------------------------------------------
-     8     0.826    0.400  L|░░░░░░░░░░░░░░░░░░░░| R|████████░░░░░░░░░░░░|
-    16     0.994    0.740  L|██████░░░░░░░░░░░░░░| R|███████████████░░░░░|
-    40     1.129    0.900  L|██████████░░░░░░░░░░| R|██████████████████░░|
-    96     1.433    0.980  L|████████████████████| R|████████████████████|
-   200     1.122    0.980  L|██████████░░░░░░░░░░| R|████████████████████|
+    20     0.605   0.310   0.000  T|██████████████████░░| F|██████░░░░░░░░░░░░░░|
+    40     0.629   0.310   0.000  T|██████████████████░░| F|██████░░░░░░░░░░░░░░|
+    96     0.685   0.310   0.000  T|████████████████████| F|██████░░░░░░░░░░░░░░|
+   200     0.678   0.315   0.000  T|████████████████████| F|██████░░░░░░░░░░░░░░|
 
-L = p50 duration_ms (relative) · R = mean |hit∩oracle| / |oracle| over gold queries
+T = median search time in ms, bar starts at zero
+F = average share of the full-search passages the fast search found
+worst = the question that found the smallest share
 ```
 
 ## Table
 
-| `hnsw_ef_search` | p50 (ms) | p99 (ms) | recall@k |
-| --- | ---: | ---: | ---: |
-| 8 | 0.826 | 0.989 | 0.4 |
-| 16 | 0.994 | 1.509 | 0.74 |
-| 40 | 1.129 | 2.7 | 0.9 |
-| 96 | 1.433 | 2.926 | 0.98 |
-| 200 | 1.122 | 2.12 | 0.98 |
+| `hnsw_ef_search` | p50 (ms) | p99 (ms) | mean recall@k | worst recall@k |
+| --- | ---: | ---: | ---: | ---: |
+| 20 | 0.605 | 0.736 | 0.31 | 0.0 |
+| 40 | 0.629 | 0.969 | 0.31 | 0.0 |
+| 96 | 0.685 | 0.974 | 0.31 | 0.0 |
+| 200 | 0.678 | 0.997 | 0.315 | 0.0 |
 
 > Hardware-specific. Reproduce: `make up && make demo` (use `COMPOSE=docker-compose` if needed).

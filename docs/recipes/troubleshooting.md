@@ -46,4 +46,4 @@ Then commit the updated JSON.
 
 **Symptom:** Unexpected overwrites or cross-tenant reads.
 
-**Fix:** Upsert key is **`(doc_id, chunk_index)`**—not unique per tenant in the default schema. Use filters and read **SECURITY.md** (multi-tenancy is client-declared). Consider **`REQUIRE_TENANT_ID=true`** for retrieve.
+**Fix:** The upsert key is **`(tenant_id, doc_id, chunk_index)`** since migration `005`. Run `scripts/migrate.py` before starting the new version; an older app version can no longer ingest after the migration. Ingesting under a different `tenant_id` creates a second row instead of moving the first. Any caller who can ingest can still name any tenant, so use filters and read **SECURITY.md** (multi-tenancy is client-declared). Consider **`REQUIRE_TENANT_ID=true`** for retrieve.

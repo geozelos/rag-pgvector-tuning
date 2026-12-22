@@ -99,37 +99,9 @@ def create_app(settings: Settings) -> FastAPI:
     app.state.settings = settings
     app.state.rate_limit_buckets = defaultdict(deque)
 
-    if (settings.cors_origins or "").strip():
-        cors_list = [o.strip() for o in settings.cors_origins.split(",") if o.strip()]
-        if cors_list:
-            app.add_middleware(
-                CORSMiddleware,
-                allow_origins=cors_list,
-                allow_credentials=True,
-                allow_methods=["*"],
-                allow_headers=["*"],
-            )
-
-    @app.middleware("http")
-    async def rate_limit_middleware(request: Request, call_next):
-        """Best-effort per-IP limit when ``RATE_LIMIT_PER_MINUTE`` is set (single-process only)."""
-        lim = settings.rate_limit_per_minute
-        if lim is None:
-            return await call_next(request)
-        path = request.url.path
-        if path in ("/health", "/ready"):
-            return await call_next(request)
-        peer = request.client.host if request.client else "unknown"
-        now = time.monotonic()
-        buckets: dict[str, deque[float]] = request.app.state.rate_limit_buckets
-        dq = buckets[peer]
-        while dq and now - dq[0] > _rate_limit_window_s:
-            dq.popleft()
-        if len(dq) >= lim:
-            return JSONResponse(status_code=429, content={"detail": "rate limit exceeded"})
-        dq.append(now)
-        return await call_next(request)
-
+    # Starlette runs the last added middleware first. Register the API key check
+    # first, then the rate limit, then CORS, so a browser preflight is answered
+    # before auth and a rejected key still counts toward the limit.
     @app.middleware("http")
     async def optional_api_key_middleware(request: Request, call_next):
         """When ``RAG_API_KEY`` is set, require credentials on all routes except probes.
@@ -162,6 +134,37 @@ def create_app(settings: Settings) -> FastAPI:
                 content={"detail": "invalid or missing API key"},
             )
         return await call_next(request)
+
+    @app.middleware("http")
+    async def rate_limit_middleware(request: Request, call_next):
+        """Best-effort per-IP limit when ``RATE_LIMIT_PER_MINUTE`` is set (single-process only)."""
+        lim = settings.rate_limit_per_minute
+        if lim is None:
+            return await call_next(request)
+        path = request.url.path
+        if path in ("/health", "/ready"):
+            return await call_next(request)
+        peer = request.client.host if request.client else "unknown"
+        now = time.monotonic()
+        buckets: dict[str, deque[float]] = request.app.state.rate_limit_buckets
+        dq = buckets[peer]
+        while dq and now - dq[0] > _rate_limit_window_s:
+            dq.popleft()
+        if len(dq) >= lim:
+            return JSONResponse(status_code=429, content={"detail": "rate limit exceeded"})
+        dq.append(now)
+        return await call_next(request)
+
+    if (settings.cors_origins or "").strip():
+        cors_list = [o.strip() for o in settings.cors_origins.split(",") if o.strip()]
+        if cors_list:
+            app.add_middleware(
+                CORSMiddleware,
+                allow_origins=cors_list,
+                allow_credentials=True,
+                allow_methods=["*"],
+                allow_headers=["*"],
+            )
 
     app.include_router(router)
     return app
@@ -293,7 +296,7 @@ async def active_profile(req: Request) -> dict[str, Any]:
 
 
 class ChunkIn(BaseModel):
-    """One text chunk and metadata; ``doc_id`` + ``chunk_index`` form the upsert key."""
+    """One text chunk and metadata; ``tenant_id`` + ``doc_id`` + ``chunk_index`` form the upsert key."""
 
     tenant_id: str = Field(default="default")
     source_type: str = Field(default="doc")
@@ -363,8 +366,7 @@ async def ingest_chunks(req: Request, body: IngestPayload) -> dict[str, Any]:
                     """
                     INSERT INTO chunks (tenant_id, source_type, doc_id, chunk_index, content, metadata, embedding)
                     VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::vector)
-                    ON CONFLICT (doc_id, chunk_index) DO UPDATE SET
-                      tenant_id = EXCLUDED.tenant_id,
+                    ON CONFLICT (tenant_id, doc_id, chunk_index) DO UPDATE SET
                       source_type = EXCLUDED.source_type,
                       content = EXCLUDED.content,
                       metadata = EXCLUDED.metadata,
@@ -419,7 +421,9 @@ class RetrievePayload(BaseModel):
     hnsw_ef_search: int | None = Field(
         default=None,
         description=(
-            "Per-request HNSW ef_search for this retrieve only. Must be within "
+            "Per-request HNSW ef_search for this retrieve only. When omitted, the "
+            "configured value is raised to k if k is larger, because HNSW returns at "
+            "most ef_search rows. An explicit value is used as given. Must be within "
             "tuner_guardrails.yaml bounds and on the runtime whitelist. Does not change "
             "process-wide PATCH /config/runtime-search. Rejected when exact is true or "
             "the active profile is not HNSW."
@@ -510,6 +514,19 @@ async def retrieve(req: Request, body: RetrievePayload) -> dict[str, Any]:
 
     ef = session.hnsw_ef_search or profile.search.hnsw_ef_search
     probes = session.ivfflat_probes or profile.search.ivfflat_probes
+    ef_below_k = False
+    if (
+        not body.exact
+        and profile.index_family == "hnsw"
+        and ef is not None
+        and ef < body.k
+        and session.hnsw_iterative_scan in (None, "off")
+    ):
+        # HNSW returns at most ef_search rows, so a configured default below k would truncate.
+        if body.hnsw_ef_search is None:
+            ef = max(ef, min(body.k, g.max_ef_search))
+            session.hnsw_ef_search = ef
+        ef_below_k = ef < body.k
     t0 = time.perf_counter()
     try:
         query_vec = await backend.embed(body.query, cfg_e.embedding_dim)
@@ -532,6 +549,10 @@ async def retrieve(req: Request, body: RetrievePayload) -> dict[str, Any]:
     plan_summary: dict[str, Any] | None = None
     async with pl.acquire() as conn:
         async with conn.transaction():
+            # Exact and fast retrieves share one SQL string. After a few executions
+            # Postgres may reuse a generic plan built under the other mode's GUCs,
+            # so exact=true can keep using HNSW and explain can disagree with the run.
+            await conn.execute("SELECT set_config('plan_cache_mode', 'force_custom_plan', true)")
             if body.exact:
                 # Exact cosine order for recall oracles (lab / eval), not production default.
                 await conn.execute("SELECT set_config('enable_indexscan', 'off', true)")
@@ -541,6 +562,8 @@ async def retrieve(req: Request, body: RetrievePayload) -> dict[str, Any]:
                 # prefer seq-scan+sort (looks like "slow + perfect recall") and hide the knob.
                 await conn.execute("SELECT set_config('enable_seqscan', 'off', true)")
                 await apply_search_session_params(conn, profile, session)
+            rows = await conn.fetch(sql, *sql_params)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
             if body.explain and not body.exact:
                 explain_rows = await conn.fetch(f"EXPLAIN (FORMAT JSON) {sql}", *sql_params)
                 if explain_rows:
@@ -548,9 +571,6 @@ async def retrieve(req: Request, body: RetrievePayload) -> dict[str, Any]:
                     if isinstance(plan_raw, str):
                         plan_raw = json.loads(plan_raw)
                     plan_summary = vector_index_used_from_explain(plan_raw)
-            rows = await conn.fetch(sql, *sql_params)
-
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
     payload = telemetry.emit_retrieve(
         duration_ms=elapsed_ms,
         k=body.k,
@@ -578,6 +598,8 @@ async def retrieve(req: Request, body: RetrievePayload) -> dict[str, Any]:
     }
     if plan_summary is not None:
         out["plan"] = plan_summary
+    if ef_below_k:
+        out["ef_search_below_k"] = True
     return out
 
 

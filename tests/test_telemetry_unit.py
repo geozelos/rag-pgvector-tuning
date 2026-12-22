@@ -6,12 +6,20 @@ from rag.profiles import Guardrails
 from rag.telemetry import TelemetryCollector, assert_param_whitelisted
 
 
-def test_emit_ingest_increments_backlog_on_failures() -> None:
+def test_emit_ingest_counts_one_failed_batch() -> None:
     col = TelemetryCollector()
     col.emit_ingest(batch_size=2, duration_ms=5.0, failures=0)
     assert col.summary()["ingest_backlog_batches_estimate"] == 0.0
-    col.emit_ingest(batch_size=1, duration_ms=1.0, failures=3)
-    assert col.summary()["ingest_backlog_batches_estimate"] == 3.0
+    col.emit_ingest(batch_size=5, duration_ms=1.0, failures=5)
+    assert col.summary()["ingest_backlog_batches_estimate"] == 1.0
+
+
+def test_successful_ingest_drains_backlog() -> None:
+    col = TelemetryCollector()
+    col.emit_ingest(batch_size=5, duration_ms=1.0, failures=5)
+    for _ in range(3):
+        col.emit_ingest(batch_size=5, duration_ms=1.0, failures=0)
+    assert col.summary()["ingest_backlog_batches_estimate"] == 0.0
 
 
 def test_emit_retrieve_populates_latency_percentiles() -> None:
